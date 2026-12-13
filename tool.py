@@ -162,12 +162,139 @@ def tea16_decrypt(block, key):
     return struct.pack("<2I", left, right)
 
 
+def keeloq16_decrypt_64(block, key_bytes):
+    """16-round KeeLoq-style 32-bit block decrypt with 64-bit key (Mode 2 non-IDR)."""
+    x = struct.unpack("<I", block)[0]
+    key = struct.unpack("<Q", key_bytes)[0]
+    nlf = 0x3A5C742E
+    for r in range(ROUNDS):
+        kbit = (key >> ((15 - r) & 63)) & 1
+        nlf_idx = (
+            (x & 1)
+            | ((x >> 7) & 2)
+            | ((x >> 17) & 4)
+            | ((x >> 22) & 8)
+            | ((x >> 26) & 16)
+        )
+        nlf_bit = (nlf >> nlf_idx) & 1
+        x = (((x << 1) | (x >> 31)) & MASK32) ^ ((x >> 15) & 1) ^ kbit ^ nlf_bit
+    return struct.pack("<I", x)
+
+
+def keeloq16_decrypt_32(block, key_bytes):
+    """16-round KeeLoq-style 32-bit block decrypt with 32-bit key (Mode 3 IDR)."""
+    x = struct.unpack("<I", block)[0]
+    key = struct.unpack("<I", key_bytes)[0]
+    nlf = 0x3A5C742E
+    for r in range(ROUNDS):
+        kbit = (key >> ((15 - r) & 63)) & 1
+        nlf_idx = (
+            (x & 1)
+            | ((x >> 7) & 2)
+            | ((x >> 17) & 4)
+            | ((x >> 22) & 8)
+            | ((x >> 26) & 16)
+        )
+        nlf_bit = (nlf >> nlf_idx) & 1
+        x = (((x << 1) | (x >> 31)) & MASK32) ^ ((x >> 15) & 1) ^ kbit ^ nlf_bit
+    return struct.pack("<I", x)
+
+
+def _build_mode3_inv_sbox():
+    sbox = list(range(256))
+    for i in range(255, 0, -1):
+        j = ((i * 1103515245 + 12345) & MASK32) % (i + 1)
+        sbox[i], sbox[j] = sbox[j], sbox[i]
+    inv = [0] * 256
+    for i in range(256):
+        inv[sbox[i]] = i
+    return bytes(inv)
+
+
+_MODE3_INV_SBOX = _build_mode3_inv_sbox()
+
+
+def _ror16(v, n):
+    v &= 0xFFFF
+    return ((v >> n) | (v << (16 - n))) & 0xFFFF
+
+
+def _rol16(v, n):
+    v &= 0xFFFF
+    return ((v << n) | (v >> (16 - n))) & 0xFFFF
+
+
+def mode3_decrypt_key_word(data, target_off):
+    """Decrypt the 4-byte key word at data[target_off:target_off+4] using Speck-32 + invS."""
+    k0, l0, l1, l2 = struct.unpack("<4H", data[:8])
+    l_arr = [k0, l0, l1, l2]
+    round_keys = [0] * 22
+    round_keys[0] = k0 ^ 4951
+    round_keys[1] = l0 ^ 9320
+    round_keys[2] = l1 ^ 0x9BE1
+    round_keys[3] = l2 ^ 0xACE1
+    k_cur = k0
+    for i in range(18):
+        idx = i & 3
+        t = _ror16(k_cur, 7) ^ l_arr[idx]
+        next_k = _rol16(t, 2) ^ (k_cur ^ i)
+        l_arr[idx] = i ^ t
+        round_keys[i + 4] = ((i * 17) ^ next_k) & 0xFFFF
+        k_cur = next_k
+
+    l_word, r_word = struct.unpack("<2H", data[target_off:target_off + 4])
+    l_word, r_word = r_word, l_word
+    for i in range(18, -1, -1):
+        rk = round_keys[i]
+        new_l = _ror16(l_word ^ rk, 5)
+        new_r = _ror16(((r_word ^ rk) - new_l) & 0xFFFF, 5)
+        l_word, r_word = new_l, new_r
+    raw = struct.pack("<2H", l_word, r_word)
+    data[target_off:target_off + 4] = bytes(_MODE3_INV_SBOX[b] for b in raw)
+
+
+def _select_mode2_params(data):
+    """Return (stride, key_offset) for Mode 2."""
+    arr = [160, 192, 224, 256]
+    base = data[0] & 7
+    v0 = struct.unpack_from("<I", data, base)[0]
+    if v0 % 160 > 80:
+        arr[0] = v0 % 160
+    if struct.unpack_from("<I", data, base + 1)[0] % 192 > 96:
+        arr[1] = struct.unpack_from("<I", data, base + 1)[0] % 192
+    if struct.unpack_from("<I", data, base + 2)[0] % 224 > 112:
+        arr[2] = struct.unpack_from("<I", data, base + 2)[0] % 224
+    if struct.unpack_from("<I", data, base + 3)[0] % 256 > 128:
+        arr[3] = struct.unpack_from("<I", data, base + 3)[0] % 256
+    return arr[v0 & 3], base
+
+
+def _select_mode3_params(data):
+    """Return (stride, key_offset) for Mode 3 after decrypting the 4-byte key word."""
+    arr = [160, 192, 224, 256, 288]
+    key_off = (data[0] & 7) + 8
+    mode3_decrypt_key_word(data, key_off)
+    v0 = struct.unpack_from("<I", data, key_off)[0]
+    if v0 % 160 > 80:
+        arr[0] = v0 % 160
+    if struct.unpack_from("<I", data, key_off + 1)[0] % 192 > 96:
+        arr[1] = struct.unpack_from("<I", data, key_off + 1)[0] % 192
+    if struct.unpack_from("<I", data, key_off + 2)[0] % 224 > 112:
+        arr[2] = struct.unpack_from("<I", data, key_off + 2)[0] % 224
+    if struct.unpack_from("<I", data, key_off + 3)[0] % 256 > 128:
+        arr[3] = struct.unpack_from("<I", data, key_off + 3)[0] % 256
+    if struct.unpack_from("<I", data, key_off + 4)[0] % 288 > 144:
+        arr[4] = struct.unpack_from("<I", data, key_off + 4)[0] % 288
+    return arr[v0 % 5], key_off
+
+
 @dataclass
 class VideoState:
     mode: Optional[int] = None
     nals: Counter = field(default_factory=Counter)
     decrypted_slices: int = 0
     tea_blocks: int = 0
+    keeloq_blocks: int = 0
     outer_escape_bytes_removed: int = 0
 
 
@@ -181,23 +308,50 @@ def decrypt_nal(nal, state):
         if len(nal) < 4:
             raise FormatError("Truncated SPS")
         state.mode = nal[2] & 3
-        if state.mode != 1:
-            raise FormatError("Unsupported SPS encryption mode %d; only mode 1 was verified" % state.mode)
         return nal
     if nal_type not in (1, 5) or len(nal) < 129:
         return nal
-    if state.mode != 1:
-        raise FormatError("Slice precedes a mode-1 SPS; use --assume-mode1 only with a known mode-1 stream")
+    if state.mode is None:
+        raise FormatError("Slice precedes an SPS; use --assume-mode1 only with a known mode-1 stream")
+    if state.mode == 0:
+        return nal
     # Remove the encryption layer's prevention bytes once. The recovered bytes
     # already contain the original encoded video syntax; do not escape again.
     data = bytearray(OUTER_ESCAPE.sub(b"\x00\x00", nal))
     state.outer_escape_bytes_removed += len(nal) - len(data)
     if len(data) < 40:
         raise FormatError("Slice became too short after outer unescaping")
-    key = struct.unpack("<4I", data[16:32])
-    for offset in range(32, len(data) - 7, 80):
-        data[offset:offset + 8] = tea16_decrypt(data[offset:offset + 8], key)
-        state.tea_blocks += 1
+    if state.mode == 1:
+        key = struct.unpack("<4I", data[16:32])
+        for offset in range(32, len(data) - 7, 80):
+            data[offset:offset + 8] = tea16_decrypt(data[offset:offset + 8], key)
+            state.tea_blocks += 1
+    elif state.mode == 2:
+        stride, key_off = _select_mode2_params(data)
+        if nal_type == 1:
+            key64 = bytes(data[key_off:key_off + 8])
+            for offset in range(32, len(data) - 16, stride):
+                data[offset:offset + 4] = keeloq16_decrypt_64(data[offset:offset + 4], key64)
+                state.keeloq_blocks += 1
+        else:
+            key = struct.unpack("<4I", data[key_off:key_off + 16])
+            for offset in range(32, len(data) - 16, stride):
+                data[offset:offset + 8] = tea16_decrypt(data[offset:offset + 8], key)
+                state.tea_blocks += 1
+    elif state.mode == 3:
+        stride, key_off = _select_mode3_params(data)
+        if nal_type == 5:
+            key32 = bytes(data[key_off:key_off + 4])
+            for offset in range(32, len(data) - 16, stride):
+                data[offset:offset + 4] = keeloq16_decrypt_32(data[offset:offset + 4], key32)
+                state.keeloq_blocks += 1
+        else:
+            key = struct.unpack("<4I", data[key_off:key_off + 16])
+            for offset in range(32, len(data) - 16, stride):
+                data[offset:offset + 8] = tea16_decrypt(data[offset:offset + 8], key)
+                state.tea_blocks += 1
+    else:
+        raise FormatError("Unsupported SPS encryption mode %d" % state.mode)
     state.decrypted_slices += 1
     # WASM applies a name-derived middle XOR. The downstream JS applies it
     # again. Those two operations cancel in the complete player pipeline.
@@ -321,8 +475,8 @@ def decrypt_ts(data, video_pid=None, assume_mode1=False):
                 raise FormatError("PES length overflow")
             header[4:6] = new_size.to_bytes(2, "big")
         write_pes_to_original_slots(packets, indices, bytes(header) + body)
-    if not state.decrypted_slices:
-        raise FormatError("No mode-1 encrypted slices were processed")
+    if state.mode in (1, 2, 3) and not state.decrypted_slices:
+        raise FormatError("No encrypted slices were processed")
     normalize_video_cc(packets, video_pid)
     result = b"".join(packets)
     return result, {
@@ -332,6 +486,7 @@ def decrypt_ts(data, video_pid=None, assume_mode1=False):
         "video_pes": len(groups), "mode": state.mode,
         "nal_counts": {str(k): v for k, v in sorted(state.nals.items())},
         "decrypted_slices": state.decrypted_slices, "tea_blocks": state.tea_blocks,
+        "keeloq_blocks": state.keeloq_blocks,
         "outer_escape_bytes_removed": state.outer_escape_bytes_removed,
     }
 
